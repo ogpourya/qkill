@@ -48,7 +48,7 @@ Selection follows the same PID across refreshes, so re-sorting never slides the 
 Metric sources:
 
 - RAM: resident memory (RSS)
-- CPU: per-process CPU%
+- CPU: process share of all logical cores (0-100%), current interval
 - DSK: disk read+write rate via process I/O counters
 - NET: per-PID rate from `ss -tinp` (Linux) or `nettop` (macOS); 0 when tool missing
 - GPU: VRAM/GTT + engine % from Linux DRM fdinfo (AMD/Intel), plus `nvidia-smi pmon` for NVIDIA

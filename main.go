@@ -45,9 +45,9 @@ var (
 )
 
 const (
-	steadyInterval  = 1000 * time.Millisecond
-	warmupInterval  = 200 * time.Millisecond
-	killGracePeriod = 3 * time.Second
+	steadyInterval   = 1000 * time.Millisecond
+	warmupInterval   = 200 * time.Millisecond
+	killGracePeriod  = 3 * time.Second
 	killPollInterval = 40 * time.Millisecond
 )
 
@@ -109,9 +109,23 @@ type cachedProc struct {
 	lastDisk     uint64
 	lastNet      uint64
 	lastGPUNs    uint64
+	lastCPU      float64 // cumulative CPU seconds at last sample
 	hasNetSample bool
 	hasGPUSample bool
+	hasCPUSample bool
 	lastSample   time.Time
+}
+
+// cpuShare converts CPU seconds used over elapsed wall time to 0-100% of all cores.
+func cpuShare(cpuSeconds, elapsed float64) float64 {
+	if cpuSeconds <= 0 || elapsed <= 0 {
+		return 0
+	}
+	pct := cpuSeconds / (elapsed * float64(runtime.NumCPU())) * 100
+	if pct > 100 {
+		return 100
+	}
+	return pct
 }
 
 var (
@@ -141,22 +155,22 @@ func initTools() {
 }
 
 type model struct {
-	procs    []proc
-	query    textinput.Model
-	cursor   int
-	height   int
-	width    int
-	sortBy   sortMode
-	quitting bool
-	killPID  int32
-	killName string
+	procs        []proc
+	query        textinput.Model
+	cursor       int
+	height       int
+	width        int
+	sortBy       sortMode
+	quitting     bool
+	killPID      int32
+	killName     string
 	killDeadline time.Time
-	askForce bool
-	killing  bool
-	gone     proc // snapshot of selected proc that exited; pinned until user moves
-	hasGone  bool
-	goneIdx  int // pinned position of gone in the filtered list
-	errMsg   string
+	askForce     bool
+	killing      bool
+	gone         proc // snapshot of selected proc that exited; pinned until user moves
+	hasGone      bool
+	goneIdx      int // pinned position of gone in the filtered list
+	errMsg       string
 }
 
 type tickMsg time.Time
@@ -258,7 +272,12 @@ func fetchProcs() tea.Msg {
 			cmdline = sanitizeReplacer.Replace(cmdline)
 			ctime, _ := h.CreateTime()
 
-			_, _ = h.CPUPercent()
+			lastCPU := 0.0
+			hasCPU := false
+			if cput, err := h.Times(); err == nil {
+				lastCPU = cput.Total()
+				hasCPU = true
+			}
 			var initDisk uint64
 			if ioStat, err := h.IOCounters(); err == nil && ioStat != nil {
 				initDisk = ioStat.ReadBytes + ioStat.WriteBytes
@@ -273,6 +292,8 @@ func fetchProcs() tea.Msg {
 				cmdlineLower: strings.ToLower(cmdline),
 				lastDisk:     initDisk,
 				lastNet:      netTotals[pid],
+				lastCPU:      lastCPU,
+				hasCPUSample: hasCPU,
 				hasNetSample: netTotals[pid] > 0,
 				lastSample:   now,
 			}
@@ -295,10 +316,18 @@ func fetchProcs() tea.Msg {
 			mem = mi.RSS
 		}
 
-		// 2. CPU
+		// 2. CPU (share of all logical cores, current interval)
 		var cpuPct float64
 		if !fresh {
-			cpuPct, _ = cp.handle.CPUPercent()
+			if cput, err := cp.handle.Times(); err == nil {
+				if cp.hasCPUSample && dt > 0 {
+					if delta := cput.Total() - cp.lastCPU; delta >= 0 {
+						cpuPct = cpuShare(delta, dt)
+					}
+				}
+				cp.lastCPU = cput.Total()
+				cp.hasCPUSample = true
+			}
 		}
 
 		// 3. Disk I/O rate (bytes/sec)
@@ -826,6 +855,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.quitting = true
 					return m, tea.Quit
 				}
+			} else if msg.String() == "y" || msg.String() == "Y" {
+				_ = syscall.Kill(int(m.killPID), syscall.SIGKILL)
+				m.quitting = true
+				return m, tea.Quit
 			}
 			if msg.String() == "ctrl+c" || msg.String() == "esc" {
 				m.quitting = true
@@ -966,7 +999,7 @@ func (m model) View() string {
 			b.WriteString(subtle.Render(fmt.Sprintf(" process %d (%s) still running — force kill? (y/n) ", m.killPID, m.killName)))
 		} else {
 			b.WriteString(prompt.Render("  ⚡"))
-			b.WriteString(subtle.Render(fmt.Sprintf(" sent SIGTERM to %d (%s), waiting... ", m.killPID, m.killName)))
+			b.WriteString(subtle.Render(fmt.Sprintf(" sent SIGTERM to %d (%s), waiting... (y force) ", m.killPID, m.killName)))
 		}
 		b.WriteString("\n")
 		return b.String()
