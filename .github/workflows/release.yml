@@ -8,7 +8,8 @@ on:
     branches: [main, master]
   workflow_dispatch:
   schedule:
-    # Safety net: a push that skipped CI self-heals the next day.
+    # Daily rebuild; GitHub disables scheduled workflows after 60 days idle,
+    # so re-enable the workflow if the repo has been dormant.
     - cron: '23 5 * * *'
 
 permissions:
@@ -22,12 +23,18 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: release
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+
+      - name: Test
+        run: go test ./...
 
       - name: Build
         run: |
@@ -63,10 +70,15 @@ jobs:
 
           Or grab a binary from the files below, then \`sha256sum -c SHA256SUMS\`.
           "
+          # GitHub occasionally 500s while the tag moves; retry.
+          retry() { for i in 1 2 3; do "$@" && return 0; sleep 5; done; return 1; }
           # Move the rolling tag onto HEAD; create it on the first run.
           gh api -X PATCH "repos/$REPO/git/refs/tags/latest" -f sha="$SHA" -F force=true >/dev/null 2>&1 \
             || gh api -X POST "repos/$REPO/git/refs" -f ref=refs/tags/latest -f sha="$SHA" >/dev/null
-          gh release create latest --title "latest ($SHORT)" --notes "$NOTES" 2>/dev/null \
-            || gh release edit latest --title "latest ($SHORT)" --notes "$NOTES"
-          gh release upload latest dist/* --clobber
+          if gh release view latest >/dev/null 2>&1; then
+            retry gh release edit latest --title "latest ($SHORT)" --notes "$NOTES"
+          else
+            retry gh release create latest --title "latest ($SHORT)" --notes "$NOTES"
+          fi
+          retry gh release upload latest dist/* --clobber
           echo "published https://github.com/$REPO/releases/tag/latest"
